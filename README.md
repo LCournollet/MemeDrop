@@ -27,6 +27,7 @@ Quand quelqu'un poste une image, un GIF ou une vidéo dans un salon Discord reli
 - 🔊 **Volume, mute, et réception on/off** depuis l'icône de la barre des tâches
 - 🖥️ **Choix de l'écran et de la position** (multi-écrans), opacité réglable
 - 📚 **Bibliothèque** de tous les memes déjà passés, avec favoris, pour les renvoyer en un clic
+- 🏆 **Classement hebdo** : chaque dimanche à 18h, le top 10 des plus gros posteurs de memes est publié dans le salon Discord
 - 🔄 **Mises à jour automatiques**
 
 ## 🧩 Comment ça marche
@@ -61,6 +62,13 @@ Tu peux rejoindre plusieurs salons, et en ajouter ou en retirer à tout moment d
 | `!!STOP` | Coupe le meme en cours (message seul) | `!!STOP` |
 
 Les commandes se combinent : `trop drôle :20 /5`.
+
+### 🏆 Classement de la semaine
+
+Chaque meme envoyé (avec une image, un GIF, une vidéo ou un lien) rapporte un point à son auteur, et les renvois depuis la bibliothèque comptent pour la personne qui les renvoie.
+Tous les **dimanches à 18h (heure de Paris)**, le bot publie dans le salon Discord le **top 10 de la semaine** et couronne le roi des memes 👑. Puis les compteurs repartent à zéro.
+
+Le message de classement n'est jamais affiché en overlay. Dans le panneau Gestion, le bouton 🏆 d'un salon poste un aperçu du classement en cours.
 
 ## 🛠️ Héberger ta propre instance
 

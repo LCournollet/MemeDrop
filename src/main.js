@@ -1102,6 +1102,10 @@ ipcMain.handle('admin:logout', () => {
 
 ipcMain.handle('admin:guilds', async () => adminFetch('/admin/guilds', { method: 'GET' }));
 
+ipcMain.handle('admin:leaderboard-post', async (_e, code) => {
+  return await adminFetch('/admin/leaderboard/post', { method: 'POST', body: JSON.stringify({ code }) });
+});
+
 ipcMain.handle('admin:leave-guild', async (_e, guildId) => {
   return await adminFetch('/admin/guilds/' + encodeURIComponent(String(guildId)), { method: 'DELETE' });
 });

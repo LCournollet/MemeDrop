@@ -33,6 +33,7 @@ if (!isSubFrame) contextBridge.exposeInMainWorld('memedrop', {
   adminLogout: () => ipcRenderer.invoke('admin:logout'),
   adminGuilds: () => ipcRenderer.invoke('admin:guilds'),
   leaveGuild: (guildId) => ipcRenderer.invoke('admin:leave-guild', guildId),
+  postLeaderboard: (code) => ipcRenderer.invoke('admin:leaderboard-post', code),
   pushToken: (token) => ipcRenderer.invoke('admin:push-token', token),
   addRoom: (room) => ipcRenderer.invoke('admin:add-room', room),
   deleteRoom: (code) => ipcRenderer.invoke('admin:delete-room', code),

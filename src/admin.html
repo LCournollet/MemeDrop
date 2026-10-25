@@ -347,6 +347,7 @@
             ? '<button class="btn-ok btn-sm" disabled>Rejoint</button>'
             : `<button class="btn-secondary btn-sm" data-act="join" data-code="${escapeHtml(r.code)}" title="Recevoir les memes de ce salon dans cette app">Rejoindre</button>`}
           <button class="btn-secondary btn-sm" data-act="test" data-code="${escapeHtml(r.code)}">Test</button>
+          <button class="btn-secondary btn-sm" data-act="leaderboard" data-code="${escapeHtml(r.code)}" title="Poster un apercu du classement de la semaine dans le channel (sans remise a zero)">🏆</button>
           <button class="btn-danger btn-sm" data-act="delete" data-code="${escapeHtml(r.code)}">Supprimer</button>
         </td>
       </tr>`;
@@ -427,6 +428,13 @@
     }
     if (act === 'test') {
       await window.memedrop.broadcastTest(code);
+      return;
+    }
+    if (act === 'leaderboard') {
+      if (!confirm(`Poster un apercu du classement en cours dans le channel du salon "${code}" ?\n(Le vrai classement est poste automatiquement chaque dimanche a 18h.)`)) return;
+      const res = await window.memedrop.postLeaderboard(code);
+      if (res.body?.error === 'empty') alert('Personne n\'a encore envoye de meme dans ce salon cette semaine.');
+      else if (!res.ok || !res.body?.ok) alert('Echec : ' + (res.body?.message || res.body?.error || res.status));
       return;
     }
     if (act === 'delete') {

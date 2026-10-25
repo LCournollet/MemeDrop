@@ -4,7 +4,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
-const { Client, GatewayIntentBits, Partials, ChannelType, PermissionFlagsBits } = require('discord.js');
+const { Client, GatewayIntentBits, Partials, ChannelType, PermissionFlagsBits, EmbedBuilder } = require('discord.js');
 
 const PORT = Number(process.env.PORT) || 8787;
 // Pas de valeur par defaut : sans ADMIN_PASSWORD, l'API admin est desactivee
@@ -12,6 +12,14 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
 const CONFIG_PATH = process.env.CONFIG_PATH || path.join(__dirname, 'config.json');
 const LIBRARY_PATH = process.env.LIBRARY_PATH || path.join(__dirname, 'library.json');
 const LIBRARY_MAX_ENTRIES = 5000;
+const STATS_PATH = process.env.STATS_PATH || path.join(__dirname, 'stats.json');
+// Classement hebdo : poste le dimanche a 18h, heure de Paris
+const LEADERBOARD_TZ = 'Europe/Paris';
+const LEADERBOARD_DAY = 0;   // dimanche
+const LEADERBOARD_HOUR = 18;
+// Pied de l'embed : sert aussi a reconnaitre nos messages de classement pour
+// ne jamais les relayer vers les apps
+const LEADERBOARD_FOOTER = 'MemeDrop · Classement hebdo';
 const UPDATE_MANIFEST_URL = process.env.UPDATE_MANIFEST_URL || 'https://memedrop.57-131-40-94.sslip.io/latest.json';
 const UPDATE_POLL_INTERVAL_MS = 5 * 60 * 1000; // 5 min
 
@@ -23,6 +31,7 @@ const MEDIA_RE = {
 
 let config = loadConfig();
 let library = loadLibrary();
+let stats = loadStats();
 let discordClient = null;
 let reconnectTimer = null;
 let discordStatus = 'stopped';
@@ -80,6 +89,167 @@ function libraryHash(s) {
     h = ((h << 5) - h + s.charCodeAt(i)) | 0;
   }
   return 'e' + Math.abs(h).toString(36);
+}
+
+// --- Classement hebdo ---
+// Compte les memes (avec media) envoyes par chaque personne, par salon. Le
+// dimanche a 18h (heure de Paris), le bot poste le top 10 dans le channel de
+// chaque salon puis remet les compteurs a zero.
+
+// Date / heure actuelles a Paris : { day: 'YYYY-MM-DD', weekday: 0-6, hour }
+function parisNow(date = new Date()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: LEADERBOARD_TZ,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    weekday: 'short', hour: '2-digit', hourCycle: 'h23'
+  }).formatToParts(date).map((p) => [p.type, p.value]));
+  const weekdays = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  return {
+    day: `${parts.year}-${parts.month}-${parts.day}`,
+    weekday: weekdays[parts.weekday],
+    hour: parseInt(parts.hour, 10)
+  };
+}
+
+function isLeaderboardTime(now) {
+  return now.weekday === LEADERBOARD_DAY && now.hour >= LEADERBOARD_HOUR;
+}
+
+function loadStats() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(STATS_PATH, 'utf8'));
+    return { rooms: raw.rooms || {}, lastPostedDay: raw.lastPostedDay || null };
+  } catch (_) {
+    // Premier lancement un dimanche soir : on ne poste pas un classement vide
+    // tout de suite, on attend la semaine prochaine
+    const now = parisNow();
+    return { rooms: {}, lastPostedDay: isLeaderboardTime(now) ? now.day : null };
+  }
+}
+
+let statsSaveTimer = null;
+function saveStats() {
+  if (statsSaveTimer) return;
+  statsSaveTimer = setTimeout(() => {
+    statsSaveTimer = null;
+    try { fs.writeFileSync(STATS_PATH, JSON.stringify(stats, null, 2)); }
+    catch (e) { console.error('[stats] save error:', e.message); }
+  }, 2000);
+}
+
+// who : { key, userId, name, avatarUrl }
+function recordMeme(roomCode, who) {
+  if (!who || !who.key) return;
+  if (!stats.rooms[roomCode]) stats.rooms[roomCode] = { since: Date.now(), users: {} };
+  const users = stats.rooms[roomCode].users;
+  const u = users[who.key] || (users[who.key] = { userId: who.userId || null, name: '', avatarUrl: null, count: 0 });
+  // Garde le pseudo / avatar le plus recent
+  u.name = who.name || u.name;
+  u.avatarUrl = who.avatarUrl || u.avatarUrl;
+  u.count += 1;
+  saveStats();
+}
+
+// Les renvois depuis la bibliotheque passent par un webhook (ou le bot) : on
+// note qui a clique "Envoyer" pour lui attribuer le meme a son arrivee.
+const pendingAuthors = [];
+function addPendingAuthor(channelId, content, who) {
+  const now = Date.now();
+  while (pendingAuthors.length && pendingAuthors[0].expires < now) pendingAuthors.shift();
+  pendingAuthors.push({ channelId, content: String(content).trim(), who, expires: now + 60000 });
+}
+function takePendingAuthor(channelId, content) {
+  const now = Date.now();
+  const c = String(content || '').trim();
+  const i = pendingAuthors.findIndex((p) => p.expires >= now && p.channelId === channelId && p.content === c);
+  if (i < 0) return null;
+  return pendingAuthors.splice(i, 1)[0].who;
+}
+
+// Qui compte pour ce message : l'auteur Discord, ou la personne qui a renvoye
+// depuis la bibliotheque. null = message du bot sans auteur connu (pas compte).
+function statsAuthorFor(message, author) {
+  const botId = discordClient?.user?.id;
+  const isRelay = !!message.webhookId || message.author.id === botId;
+  if (isRelay) {
+    const pending = takePendingAuthor(message.channelId, message.content);
+    if (pending) return pending;
+    if (message.author.id === botId) return null;
+    return { key: 'name:' + author.name.toLowerCase(), userId: null, name: author.name, avatarUrl: author.avatarUrl };
+  }
+  return { key: message.author.id, userId: message.author.id, name: author.name, avatarUrl: author.avatarUrl };
+}
+
+function topUsers(roomCode, limit = 10) {
+  const users = Object.values(stats.rooms[roomCode]?.users || {});
+  return users.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)).slice(0, limit);
+}
+
+function plural(n, word) {
+  return `${n} ${word}${n > 1 ? 's' : ''}`;
+}
+
+function buildLeaderboard(roomCode, preview) {
+  const top = topUsers(roomCode);
+  if (top.length === 0) return null;
+  const total = Object.values(stats.rooms[roomCode].users).reduce((sum, u) => sum + u.count, 0);
+  const medals = ['🥇', '🥈', '🥉'];
+  const lines = top.map((u, i) => {
+    const rank = medals[i] || `\`${String(i + 1).padStart(2, ' ')}.\``;
+    return `${rank} **${u.name}** · ${plural(u.count, 'meme')}`;
+  });
+  const winner = top[0];
+  const title = '🏆 Classement des memes de la semaine' + (preview ? ' (aperçu)' : '');
+  const intro = `👑 **${winner.name}** est le roi des memes cette semaine avec **${plural(winner.count, 'meme')}** !`;
+  const footer = `${LEADERBOARD_FOOTER} · ${plural(total, 'meme')} cette semaine`;
+  const embed = new EmbedBuilder()
+    .setColor(0xF5B700)
+    .setTitle(title)
+    .setDescription(intro + '\n\n' + lines.join('\n'))
+    .setFooter({ text: footer })
+    .setTimestamp(new Date());
+  if (winner.avatarUrl) embed.setThumbnail(winner.avatarUrl);
+  // Version texte si le bot n'a pas la permission "Integrer des liens"
+  const text = `**${title}**\n${intro}\n\n${lines.join('\n')}\n-# ${footer}`;
+  return { embed, text };
+}
+
+// Poste le classement d'un salon dans son channel. Renvoie true si poste.
+async function postLeaderboard(room, preview) {
+  const lb = buildLeaderboard(room.code, preview);
+  if (!lb || !discordClient) return false;
+  const channel = discordClient.channels.cache.get(room.channelId)
+    || await discordClient.channels.fetch(room.channelId).catch(() => null);
+  if (!channel || !channel.send) return false;
+  const me = channel.guild?.members?.me;
+  const canEmbed = !me || channel.permissionsFor(me)?.has(PermissionFlagsBits.EmbedLinks);
+  // Pas de mentions : les pseudos sont en texte, personne n'est notifie
+  const payload = canEmbed
+    ? { embeds: [lb.embed], allowedMentions: { parse: [] } }
+    : { content: lb.text, allowedMentions: { parse: [] } };
+  await channel.send(payload);
+  return true;
+}
+
+async function postAllLeaderboards() {
+  for (const room of config.rooms) {
+    try {
+      if (await postLeaderboard(room, false)) console.log(`[leaderboard] poste pour ${room.code}`);
+    } catch (e) {
+      console.log(`[leaderboard] echec pour ${room.code}: ${e.message}`);
+    }
+  }
+  // Nouvelle semaine : tout le monde repart de zero
+  stats.rooms = {};
+}
+
+async function checkLeaderboardSchedule() {
+  const now = parisNow();
+  if (!isLeaderboardTime(now) || stats.lastPostedDay === now.day) return;
+  if (discordStatus !== 'connected') return; // on reessaiera au prochain tour
+  stats.lastPostedDay = now.day;
+  await postAllLeaderboards();
+  saveStats();
 }
 
 // Recupere l'identite Discord (pseudo + avatar) d'un user a partir de son ID.
@@ -525,11 +695,18 @@ async function handleIncomingMessage(message) {
     roomCode: room.code
   };
 
+  const statsAuthor = statsAuthorFor(message, author);
+
   // helper pour construire le payload meme avec la duration custom propagee
   // forceDuration: true indique au client d'utiliser duration tel quel
   // (sans le combiner avec la duree du media)
   // startTime: secondes pour demarrer la lecture (video/audio) plus tard
-  const meme = (extra) => ({
+  const meme = (extra) => {
+    // Appele uniquement au moment de diffuser : un meme avec media = +1 au classement
+    if (extra.mediaUrl) recordMeme(room.code, statsAuthor);
+    return memePayload(extra);
+  };
+  const memePayload = (extra) => ({
     type: 'meme',
     author,
     source,
@@ -678,6 +855,9 @@ function startDiscord() {
     // Tous les autres bots sont ignores.
     if (message.author.bot) {
       const isOwnBot = message.author.id === discordClient.user?.id;
+      const isLeaderboard = message.embeds.some((e) => (e.footer?.text || '').startsWith(LEADERBOARD_FOOTER))
+        || (message.content || '').includes(LEADERBOARD_FOOTER);
+      if (isOwnBot && isLeaderboard) return;
       const isOwnWebhook = ownWebhookIds.has(message.webhookId || message.author.id);
       if (!isOwnBot && !isOwnWebhook) return;
     }
@@ -740,9 +920,11 @@ function checkAdmin(req) {
 }
 
 // Permissions demandees a l'invitation du bot : voir les salons, envoyer des
-// messages, lire l'historique, gerer les webhooks (renvoi depuis la bibliotheque)
+// messages (+ embed du classement), lire l'historique, gerer les webhooks
+// (renvoi depuis la bibliotheque)
 const BOT_INVITE_PERMISSIONS = PermissionFlagsBits.ViewChannel
   | PermissionFlagsBits.SendMessages
+  | PermissionFlagsBits.EmbedLinks
   | PermissionFlagsBits.ReadMessageHistory
   | PermissionFlagsBits.ManageWebhooks;
 
@@ -871,6 +1053,29 @@ const server = http.createServer(async (req, res) => {
       hasToken: !!config.botToken,
       rooms: config.rooms.map((r) => roomInfo(r, perRoom))
     });
+  }
+
+  // Classement en cours (depuis le dernier dimanche 18h)
+  if (url.pathname === '/admin/leaderboard' && req.method === 'GET') {
+    if (!checkAdmin(req)) return send(res, 401, { error: 'unauthorized' });
+    const rooms = {};
+    for (const r of config.rooms) rooms[r.code] = topUsers(r.code);
+    return send(res, 200, { rooms, lastPostedDay: stats.lastPostedDay });
+  }
+
+  // Poste un apercu du classement en cours dans le channel d'un salon (sans remise a zero)
+  if (url.pathname === '/admin/leaderboard/post' && req.method === 'POST') {
+    if (!checkAdmin(req)) return send(res, 401, { error: 'unauthorized' });
+    try {
+      const body = await readJson(req);
+      const room = findRoomByCode(String(body.code || ''));
+      if (!room) return send(res, 404, { error: 'room_not_found' });
+      if (!topUsers(room.code).length) return send(res, 200, { ok: false, error: 'empty' });
+      const posted = await postLeaderboard(room, true);
+      return send(res, posted ? 200 : 502, { ok: posted });
+    } catch (e) {
+      return send(res, 500, { error: 'post_failed', message: e.message });
+    }
   }
 
   if (url.pathname === '/admin/guilds' && req.method === 'GET') {
@@ -1014,12 +1219,14 @@ const server = http.createServer(async (req, res) => {
         // 2. Sinon auteur original du meme (fallback)
         let finalName = null;
         let finalAvatar = null;
+        let senderIdentified = false;
         const senderId = (body.senderDiscordId && String(body.senderDiscordId).trim()) || null;
         if (senderId) {
           const identity = await fetchDiscordIdentity(channel, senderId);
           if (identity) {
             finalName = identity.name;
             finalAvatar = identity.avatarUrl;
+            senderIdentified = true;
           } else {
             console.log('[library/send] fetchDiscordIdentity failed for id=' + senderId);
           }
@@ -1030,6 +1237,13 @@ const server = http.createServer(async (req, res) => {
           const entry = library.find((e) => e.id === entryHash);
           finalName = entry?.author?.name || null;
           finalAvatar = entry?.author?.avatarUrl || null;
+        }
+
+        // Pour le classement : le meme compte pour celui qui le renvoie
+        if (finalName) {
+          addPendingAuthor(channel.id, content, senderIdentified
+            ? { key: senderId, userId: senderId, name: finalName, avatarUrl: finalAvatar }
+            : { key: 'name:' + String(finalName).toLowerCase(), userId: null, name: finalName, avatarUrl: finalAvatar });
         }
 
         // Tente d'utiliser un webhook pour poster sous l'identite choisie
@@ -1139,7 +1353,12 @@ server.listen(PORT, () => {
   // Premier check au demarrage, puis toutes les 5 min
   pollLatestRelease();
   setInterval(pollLatestRelease, UPDATE_POLL_INTERVAL_MS);
+  // Classement hebdo : verifie chaque minute si c'est dimanche 18h a Paris
+  setInterval(() => { checkLeaderboardSchedule().catch((e) => console.log('[leaderboard] ' + e.message)); }, 60 * 1000);
 });
 
-process.on('SIGTERM', () => { stopDiscord(); server.close(() => process.exit(0)); });
-process.on('SIGINT', () => { stopDiscord(); server.close(() => process.exit(0)); });
+function flushStats() {
+  try { fs.writeFileSync(STATS_PATH, JSON.stringify(stats, null, 2)); } catch (_) {}
+}
+process.on('SIGTERM', () => { flushStats(); stopDiscord(); server.close(() => process.exit(0)); });
+process.on('SIGINT', () => { flushStats(); stopDiscord(); server.close(() => process.exit(0)); });
