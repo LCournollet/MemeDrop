@@ -32,6 +32,7 @@ const store = new Store({
     overlayDurationMs: 8000,
     overlayPosition: 'bottom-right',
     overlayDisplayId: null, // id de l'ecran Electron (null = ecran principal)
+    overlayDisplayInfo: null, // empreinte { label, x, y, width, height } : l'id change au reboot sous Windows
     overlayOpacity: 100, // 0-100, 100 = opaque
     autoLaunch: true,
     volume: 80,        // 0-100
@@ -296,13 +297,36 @@ const OVERLAY_HEIGHT = 460;
 
 // Ecran cible de l'overlay : celui choisi par l'user, sinon le principal
 // (aussi si l'ecran choisi a ete debranche)
+function displayFingerprint(d) {
+  return {
+    label: d.label || '',
+    x: d.bounds.x,
+    y: d.bounds.y,
+    width: d.bounds.width,
+    height: d.bounds.height
+  };
+}
+
 function getOverlayDisplay() {
   const id = store.get('overlayDisplayId');
-  if (id != null) {
-    const d = screen.getAllDisplays().find((x) => x.id === id);
-    if (d) return d;
+  const info = store.get('overlayDisplayInfo');
+  if (id == null && !info) return screen.getPrimaryDisplay();
+  const all = screen.getAllDisplays();
+  let d = all.find((x) => x.id === id);
+  if (d && !info) store.set('overlayDisplayInfo', displayFingerprint(d)); // migration
+  // L'id Electron n'est pas stable entre deux sessions sous Windows :
+  // on retrouve l'ecran via son empreinte (position + taille, puis nom)
+  if (!d && info) {
+    const samePos = (x) => x.bounds.x === info.x && x.bounds.y === info.y;
+    const sameSize = (x) => x.bounds.width === info.width && x.bounds.height === info.height;
+    const sameLabel = (x) => info.label && x.label === info.label;
+    d = all.find((x) => samePos(x) && sameSize(x) && (!info.label || sameLabel(x)))
+      || all.find((x) => samePos(x) && sameSize(x))
+      || all.find((x) => sameLabel(x))
+      || all.find((x) => samePos(x));
+    if (d) store.set('overlayDisplayId', d.id); // resynchronise le nouvel id
   }
-  return screen.getPrimaryDisplay();
+  return d || screen.getPrimaryDisplay();
 }
 
 // Liste des ecrans pour l'UI, tries de gauche a droite
@@ -967,6 +991,7 @@ ipcMain.handle('common:set-overlay-display', (_e, id) => {
   const d = screen.getAllDisplays().find((x) => x.id === displayId);
   if (!d) return false;
   store.set('overlayDisplayId', displayId);
+  store.set('overlayDisplayInfo', displayFingerprint(d));
   positionOverlay(store.get('overlayPosition'));
   notifyUserState();
   return true;
